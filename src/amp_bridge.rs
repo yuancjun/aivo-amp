@@ -148,8 +148,17 @@ pub fn detect_native_amp_credentials() -> Option<(String, String)> {
 }
 
 /// True if `url` points at an Amp-protocol-compatible endpoint that doesn't
-/// need the bridge — Sourcegraph's hosted endpoint or anything on localhost
-/// (typical of self-hosted Sourcegraph or CLIProxyAPI deployments).
+/// need the bridge — Sourcegraph's hosted endpoint, or a loopback server
+/// rooted at the origin (typical of a self-hosted Sourcegraph deployment).
+///
+/// Amp resolves its management RPC as an absolute `/api/internal` path, so
+/// the endpoint must serve that route at the origin root. A loopback URL
+/// carrying a provider-shaped path (`http://127.0.0.1:3425/v1`, an
+/// OpenAI-compatible gateway) is NOT such an endpoint: skipping the bridge
+/// sends `POST /api/internal?getUserInfo` to the gateway root, which answers
+/// 404 and wedges amp before it ever starts a turn. Those keys must take the
+/// bridge (management stubbed locally, model traffic forwarded to the
+/// gateway's `/v1`).
 pub fn is_amp_native_endpoint(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
@@ -158,14 +167,16 @@ pub fn is_amp_native_endpoint(url: &str) -> bool {
         return false;
     };
     let host = host.to_ascii_lowercase();
-    host == "ampcode.com"
+    if host == "ampcode.com"
         || host.ends_with(".ampcode.com")
         || host == "sourcegraph.com"
         || host.ends_with(".sourcegraph.com")
-        || host == "localhost"
-        || host == "127.0.0.1"
-        || host == "0.0.0.0"
-        || host == "::1"
+    {
+        return true;
+    }
+    let loopback =
+        host == "localhost" || host == "127.0.0.1" || host == "0.0.0.0" || host == "::1";
+    loopback && matches!(parsed.path(), "" | "/")
 }
 
 /// Response returned by `dispatch`. The streaming variant lets us deliver
@@ -3258,6 +3269,20 @@ fn ws_stub_reply(text: &str) -> Option<String> {
             "guidanceInventory": [],
             "resumeBootstrap": false,
         }),
+        // amp 0.0.1796+ sends a single-frame `executor_bootstrap` and waits
+        // for a schema-valid result. The bridge has no such payload; reply
+        // MethodNotFound so amp takes its documented fallback to the
+        // multi-wave `executor_connect` handshake we implement.
+        "executor_bootstrap" => {
+            return Some(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32601, "message": "Method not found"},
+                })
+                .to_string(),
+            );
+        }
         _ => json!({}),
     };
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string())
@@ -4161,7 +4186,14 @@ mod tests {
         assert!(is_amp_native_endpoint("https://ampcode.com"));
         assert!(is_amp_native_endpoint("https://sourcegraph.com/.api/amp/"));
         assert!(is_amp_native_endpoint("http://localhost:8317/"));
+        assert!(is_amp_native_endpoint("http://127.0.0.1:8317"));
         assert!(is_amp_native_endpoint("http://127.0.0.1:8317/"));
+        // A loopback gateway with a provider-shaped path serves the model API
+        // at `/v1`, not amp's absolute `/api/internal` — it has to go through
+        // the bridge or amp's getUserInfo lands on the gateway root (404).
+        assert!(!is_amp_native_endpoint("http://127.0.0.1:3425/v1"));
+        assert!(!is_amp_native_endpoint("http://localhost:8080/v1/"));
+        assert!(!is_amp_native_endpoint("http://127.0.0.1:8080/openai"));
         assert!(!is_amp_native_endpoint("https://api.deepseek.com"));
         assert!(!is_amp_native_endpoint("https://openrouter.ai/api/v1"));
         // Path-based spoofing must not pass — host has to be the actual
@@ -4179,6 +4211,23 @@ mod tests {
         // Garbage input
         assert!(!is_amp_native_endpoint("not a url"));
         assert!(!is_amp_native_endpoint(""));
+    }
+
+    #[test]
+    fn ws_stub_rejects_executor_bootstrap_with_method_not_found() {
+        // amp 0.0.1796+ opens with a single-frame `executor_bootstrap` and
+        // waits for a schema-valid result (60s handshake budget). The bridge
+        // only implements the multi-wave `executor_connect` handshake, so it
+        // must answer with MethodNotFound — amp then logs "Actor does not
+        // support executor_bootstrap; falling back to multi-wave
+        // executor_connect" and continues. Returning `result:{}` instead
+        // makes amp wait out the full timeout and fail with a network error.
+        let req = r#"{"jsonrpc":"2.0","id":"42","method":"executor_bootstrap","params":{}}"#;
+        let reply = ws_stub_reply(req).expect("bootstrap must be answered");
+        let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(v["id"], "42");
+        assert_eq!(v["error"]["code"], -32601);
+        assert!(v.get("result").is_none());
     }
 
     #[test]
